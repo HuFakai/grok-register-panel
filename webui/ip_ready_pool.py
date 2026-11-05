@@ -387,6 +387,14 @@ def pick_usable(
     now = time.time() if now is None else now
     exclude = set(exclude_ips or ())
     skip = _cooling_ips(now) | _bad_ips()
+    # 只认当前代理池端点的身份：旧端点残留的探测项直接跳过（不占用），
+    # 与取口侧 _filter_trusted_by_pool 的端点隔离保持一致。
+    try:
+        from webui.proxy_store import pool_endpoints
+
+        endpoints = pool_endpoints()
+    except Exception:
+        endpoints = set()
     with _POOL_LOCK:
         items = _read_items()
         def _rank(it: dict) -> int:
@@ -403,6 +411,16 @@ def pick_usable(
                 continue
             if not it.get("usable"):
                 continue
+            if endpoints:
+                try:
+                    from urllib.parse import urlsplit
+
+                    _p = urlsplit(str(it.get("template_url") or it.get("expanded_url") or ""))
+                    _ep = f"{(_p.hostname or '').lower()}:{_p.port}"
+                except ValueError:
+                    _ep = ""
+                if _ep and _ep not in endpoints:
+                    continue
             ip = str(it.get("exit_ip") or "").strip()
             if ip in exclude:
                 continue

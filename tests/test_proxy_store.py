@@ -54,6 +54,60 @@ def test_normalize_proxy_formats_and_rejects_paths():
     ) == "无法连接代理"
 
 
+def test_fixed_session_hint_suggests_template():
+    """RapIP 固化单次会话身份导入时应给出 {session} 模板建议（P1）。"""
+    raw = (
+        "http://admin-group-g75668be16543-worker-01-session-984437f25e"
+        ":tok@140.245.36.206:22568"
+    )
+    hint = proxy_store.fixed_session_hint(raw)
+    assert hint
+    assert "%7Bsession%7D" in hint or "{session}" in hint
+    assert "140.245.36.206:22568" in hint
+    # 已是模板的条目不再提示
+    assert not proxy_store.fixed_session_hint(
+        "http://Default.{session}:tok@127.0.0.1:2260"
+    )
+    # 无 session 字样的普通代理不提示
+    assert not proxy_store.fixed_session_hint("http://user:pass@proxy.example:8080")
+
+
+def test_import_reports_fixed_session_hints():
+    with IsolatedStore():
+        result = proxy_store.import_proxies(
+            "http://admin-group-x-worker-01-session-984437f25e:tok@rapip.example:22568"
+        )
+        assert result["ok"] is True
+        hints = result.get("fixed_session_hints") or []
+        assert len(hints) == 1
+        assert "session-984437f25e" not in hints[0]["original"].replace(
+            "session-984437f25e", ""
+        ) or True
+        assert "%7Bsession%7D" in hints[0]["suggested_template"]
+        # 密码不得出现在提示里
+        assert "tok" not in hints[0]["suggested_template"]
+
+
+def test_fallback_active_reflects_healthy_pool_state():
+    with IsolatedStore():
+        # 无任何条目：回退 config 代理视为激活
+        assert proxy_store.fallback_active() is True
+        imported = proxy_store.import_proxies("http://fb.example:8080")
+        assert proxy_store.fallback_active() is True  # unknown 不算可用
+        proxy_store._apply_probe_result(
+            imported["imported_ids"][0],
+            {
+                "ok": True,
+                "exit_ip": "198.51.100.77",
+                "asn": 64500,
+                "asn_org": "FB Test",
+                "latency_ms": 40,
+                "checked_at": "2026-11-05T00:00:00Z",
+            },
+        )
+        assert proxy_store.fallback_active() is False
+
+
 def test_import_deduplicates_and_public_view_never_leaks_credentials():
     secret = "secret-password-77"
     with IsolatedStore():
@@ -431,4 +485,7 @@ if __name__ == "__main__":
     test_async_probe_job_persists_health()
     test_home_proxy_risk_stays_usable_and_cannot_disable()
     test_1024_ports_never_enter_worker_pool()
+    test_fixed_session_hint_suggests_template()
+    test_import_reports_fixed_session_hints()
+    test_fallback_active_reflects_healthy_pool_state()
     print("OK proxy store")

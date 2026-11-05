@@ -65,6 +65,8 @@ def test_ban_exit_blocks_pick_and_unbans_on_success():
 def test_block_exit_disables_pool_items():
     with tempfile.TemporaryDirectory() as tmp:
         old_pool = pool._POOL_FILE
+        old_eps = register._managed_endpoint_set
+        register._managed_endpoint_set = lambda: set()
         pool._POOL_FILE = Path(tmp) / "ip_ready_pool.json"
         try:
             now = pool.time.time()
@@ -94,6 +96,7 @@ def test_block_exit_disables_pool_items():
             assert state["b"]["blocked_reason"] == "signup-throttle"
         finally:
             pool._POOL_FILE = old_pool
+            register._managed_endpoint_set = old_eps
 
 
 def test_throttle_not_counted_as_fail():
@@ -250,6 +253,8 @@ def test_pick_usable_prefers_trusted_switch():
     with tempfile.TemporaryDirectory() as tmp:
         old_pool = pool._POOL_FILE
         old_health = ip_health._HEALTH_FILE
+        old_eps = register._managed_endpoint_set
+        register._managed_endpoint_set = lambda: set()
         pool._POOL_FILE = Path(tmp) / "ip_ready_pool.json"
         ip_health._HEALTH_FILE = Path(tmp) / "ip_health.json"
         try:
@@ -275,6 +280,7 @@ def test_pick_usable_prefers_trusted_switch():
         finally:
             pool._POOL_FILE = old_pool
             ip_health._HEALTH_FILE = old_health
+            register._managed_endpoint_set = old_eps
 
 
 def test_pool_skips_cooling_and_reports_alternative():
@@ -282,6 +288,8 @@ def test_pool_skips_cooling_and_reports_alternative():
         old_pool = pool._POOL_FILE
         old_health = ip_health._HEALTH_FILE
         old_meta = ip_health._ipapi_meta
+        old_eps = register._managed_endpoint_set
+        register._managed_endpoint_set = lambda: set()
         pool._POOL_FILE = Path(tmp) / "ip_ready_pool.json"
         ip_health._HEALTH_FILE = Path(tmp) / "ip_health.json"
         ip_health._ipapi_meta = lambda ip: {}
@@ -302,6 +310,7 @@ def test_pool_skips_cooling_and_reports_alternative():
             pool._POOL_FILE = old_pool
             ip_health._HEALTH_FILE = old_health
             ip_health._ipapi_meta = old_meta
+            register._managed_endpoint_set = old_eps
 
 
 def test_trusted_priority_threshold_reads_live_config():
@@ -310,6 +319,8 @@ def test_trusted_priority_threshold_reads_live_config():
         old_pool = pool._POOL_FILE
         old_config_file = register.CONFIG_FILE
         old_meta = ip_health._ipapi_meta
+        old_eps = register._managed_endpoint_set
+        register._managed_endpoint_set = lambda: set()
         ip_health._HEALTH_FILE = Path(tmp) / "log" / "ip_health.json"
         pool._POOL_FILE = Path(tmp) / "log" / "ip_ready_pool.json"
         register.CONFIG_FILE = str(Path(tmp) / "config.json")
@@ -344,6 +355,7 @@ def test_trusted_priority_threshold_reads_live_config():
             pool._POOL_FILE = old_pool
             register.CONFIG_FILE = old_config_file
             ip_health._ipapi_meta = old_meta
+            register._managed_endpoint_set = old_eps
 
 
 def test_verify_due_sessions_marks_alive_and_demotes_after_dead_streak():

@@ -45,6 +45,7 @@ try:
     from webui.proxy_store import (
         delete_proxy,
         delete_proxies,
+        fallback_active,
         import_legacy_proxies,
         import_proxies,
         read_proxy_pool,
@@ -97,6 +98,7 @@ except ImportError:  # running as script from webui/
     from proxy_store import (  # type: ignore
         delete_proxy,
         delete_proxies,
+        fallback_active,
         import_legacy_proxies,
         import_proxies,
         read_proxy_pool,
@@ -1115,6 +1117,10 @@ def snapshot():
             int(parsed.get("ok") or 0),
         )
     traffic_summary = read_batch_traffic_summary(BATCH_TRAFFIC_HISTORY, traffic)
+    try:
+        proxy_fallback = bool(fallback_active())
+    except Exception:
+        proxy_fallback = False
     return {
         "ts": time.time(),
         "ts_human": beijing_strftime("%Y-%m-%d %H:%M:%S"),
@@ -1134,6 +1140,7 @@ def snapshot():
         "eta": eta,
         "traffic": traffic,
         "traffic_summary": traffic_summary,
+        "proxy_fallback_active": proxy_fallback,
         "blacklist": {
             "count": bl.get("count"),
             "asns": bl.get("asns"),
@@ -2554,6 +2561,7 @@ HTML = r"""<!DOCTYPE html>
       <span class="badge run-status" id="run-status" aria-label="任务状态：加载中" aria-live="polite" aria-atomic="true"><span class="dot" id="run-dot"></span><span id="run-label">加载中</span></span>
       <span class="badge mono" id="clock">--</span>
       <span class="badge" id="sync-label">实时更新</span>
+      <span class="badge fail" id="proxy-fallback-badge" hidden role="status">代理池空：正在回退 config 代理</span>
     </div>
   </div>
 </header>
@@ -2759,6 +2767,7 @@ HTML = r"""<!DOCTYPE html>
         </div>
       </div>
       <div class="msg" id="proxy-msg" role="status" aria-live="polite"></div>
+      <div class="msg" id="proxy-hint-banner" hidden role="alert"></div>
 
       <div class="proxy-list-section">
         <div class="proxy-list-head">
@@ -3951,6 +3960,16 @@ function renderProxyPool(data) {
     : (job.finished_at ? ("上次检测：健康 " + (job.healthy || 0) + "，失败 " + (job.failed || 0)) : "未开始检测");
 
   const items = proxyData.items || [];
+  const persistentHints = proxyData.fixed_session_hints || [];
+  const hintBanner = document.getElementById("proxy-hint-banner");
+  if (hintBanner) {
+    if (persistentHints.length) {
+      hintBanner.textContent = "检测到 " + persistentHints.length + " 条固化会话身份：同 session 粘性出口、改 session 才能换新 IP。建议改用模板（把 session-xxx 改成 {session}），例如 " + persistentHints[0].suggested_template;
+      hintBanner.hidden = false;
+    } else {
+      hintBanner.hidden = true;
+    }
+  }
   document.getElementById("proxy-body").innerHTML = items.length ? items.map(item => {
     const status = item.status || "unknown";
     const stateClass = ["healthy", "unhealthy", "cooldown", "testing"].includes(status) ? status : "";
@@ -3965,7 +3984,7 @@ function renderProxyPool(data) {
     return `<tr>
       <td style="text-align:center"><input class="proxy-select proxy-row-select" type="checkbox" aria-label="选择 ${esc(item.display_url || "代理")}" data-proxy-id="${item.id}" ${proxySelected.has(item.id) ? "checked" : ""} onchange="toggleProxySelection('${item.id}', this.checked)"/></td>
       <td><span class="proxy-state ${stateClass}">${esc(proxyStatusLabel(status))}</span></td>
-      <td><div class="mono proxy-endpoint">${esc(item.display_url || "")}</div><div class="proxy-meta">${item.is_template ? "Resin 会话模板" : (item.has_auth ? "凭据已隐藏" : "无鉴权")} / ${esc(item.source || "panel")}</div></td>
+      <td><div class="mono proxy-endpoint">${esc(item.display_url || "")}</div><div class="proxy-meta">${item.is_template ? "Resin 会话模板" : (item.has_auth ? "凭据已隐藏" : "无鉴权")} / ${esc(item.source || "panel")}${(proxyData.fixed_session_hints || []).some(h => h.original === item.display_url) ? " · 固化单次会话" : ""}</div></td>
       <td><div class="mono">${exit}</div><div class="proxy-meta mono">${asn}</div>${org}</td>
       <td>${usage}</td>
       <td class="mono">${latency}</td>
@@ -4021,7 +4040,9 @@ async function refreshProxies(authHelp = false) {
 function proxyImportMessage(result, prefix) {
   const errors = result.errors || [];
   const errorText = errors.length ? ("，跳过 " + errors.length + " 条：" + errors.slice(0, 2).map(item => "第 " + item.line + " 行 " + item.error).join("；")) : "";
-  return prefix + (result.imported_count || 0) + " 条，重复 " + (result.duplicate_count || 0) + " 条" + errorText;
+  const hints = result.fixed_session_hints || [];
+  const hintText = hints.length ? ("；检测到 " + hints.length + " 条固化会话身份（改 session 才能换新 IP），建议改用模板：" + hints[0].suggested_template + (hints.length > 1 ? " 等" : "")) : "";
+  return prefix + (result.imported_count || 0) + " 条，重复 " + (result.duplicate_count || 0) + " 条" + errorText + hintText;
 }
 async function startImportedProxyTests(result) {
   const ids = result.imported_ids || [];
@@ -6142,6 +6163,12 @@ function render(d) {
   else if (d.ended) runLabel = "已完成";
   document.getElementById("run-label").textContent = runLabel;
   document.getElementById("run-status").setAttribute("aria-label", "任务状态：" + runLabel);
+  const fallbackBadge = document.getElementById("proxy-fallback-badge");
+  if (fallbackBadge) {
+    fallbackBadge.hidden = !d.proxy_fallback_active;
+    fallbackBadge.textContent = "代理池空：正在回退 config 代理";
+    fallbackBadge.className = "badge fail";
+  }
   const sync = document.getElementById("sync-label");
   if (sync) {
     sync.textContent = "实时更新";

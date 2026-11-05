@@ -22,18 +22,28 @@ if str(ROOT) not in sys.path:
 @pytest.fixture(autouse=True)
 def isolate_ip_state(tmp_path):
     import ip_usage_store
+    from webui import proxy_store
     from webui import ip_health, ip_ready_pool
 
     previous_health = ip_health._HEALTH_FILE
     previous_pool = ip_ready_pool._POOL_FILE
     previous_usage = ip_usage_store._USAGE_FILE
+    previous_state = proxy_store.STATE_PATH
+    previous_lock = proxy_store.LOCK_PATH
+    previous_legacy = proxy_store.LEGACY_PATH
     log_dir = tmp_path / "log"
     ip_health._HEALTH_FILE = tmp_path / "log" / "ip_health.json"
     ip_ready_pool._POOL_FILE = log_dir / "ip_ready_pool.json"
     ip_usage_store._USAGE_FILE = log_dir / "ip_usage.json"
+    proxy_store.STATE_PATH = log_dir / "proxy_pool.json"
+    proxy_store.LOCK_PATH = log_dir / "proxy_pool.json.lock"
+    proxy_store.LEGACY_PATH = tmp_path / "proxies.txt"
     try:
         yield
     finally:
         ip_health._HEALTH_FILE = previous_health
         ip_ready_pool._POOL_FILE = previous_pool
         ip_usage_store._USAGE_FILE = previous_usage
+        proxy_store.STATE_PATH = previous_state
+        proxy_store.LOCK_PATH = previous_lock
+        proxy_store.LEGACY_PATH = previous_legacy

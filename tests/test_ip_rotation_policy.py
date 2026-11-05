@@ -221,6 +221,43 @@ def test_worker_proxy_assignments_do_not_collide_during_rotation():
         app._managed_worker_proxy_details = original_details
 
 
+def test_trusted_candidates_filtered_by_current_pool_endpoints():
+    """历史可信身份属于旧端点时不得参与取口（P0：端点隔离）。"""
+    candidates = [
+        {"ip": "203.0.113.1", "best_identity": "http://u:p@140.245.36.206:2261"},
+        {"ip": "203.0.113.2", "best_identity": "http://u:p@140.245.36.206:22568"},
+    ]
+    endpoints = {"140.245.36.206:22568"}
+    filtered = app._filter_trusted_by_pool(candidates, endpoints)
+    assert [e["ip"] for e in filtered] == ["203.0.113.2"]
+    # 池为空（未用面板池）不做过滤，保留 config 代理直跑路径
+    assert app._filter_trusted_by_pool(candidates, set()) == candidates
+    assert app._filter_trusted_by_pool([], endpoints) == []
+
+
+def test_trusted_priority_active_requires_matching_endpoints():
+    originals = {
+        name: getattr(app, name)
+        for name in (
+            "trusted_priority_min",
+            "trusted_pick_candidates",
+            "_managed_endpoint_set",
+        )
+    }
+    try:
+        app.trusted_priority_min = lambda: 1
+        app.trusted_pick_candidates = lambda: [
+            {"ip": "203.0.113.9", "best_identity": "http://u:p@old.example:2261"}
+        ]
+        app._managed_endpoint_set = lambda: {"new.example:22568"}
+        assert app.trusted_priority_active() is False
+        app._managed_endpoint_set = lambda: {"old.example:2261"}
+        assert app.trusted_priority_active() is True
+    finally:
+        for name, value in originals.items():
+            setattr(app, name, value)
+
+
 def test_ip_quota_is_shared_and_exclusive_across_workers():
     quota = app.ConcurrentIpQuota(2)
     assert quota.claim(0, "1.1.1.1") == (True, 0, "")

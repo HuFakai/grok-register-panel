@@ -40,6 +40,40 @@ except ImportError:  # running from webui/
 
 
 ROOT = Path(__file__).resolve().parent.parent
+
+SESSION_HINT_RE = re.compile(r"(?:^|-)session-[0-9a-zA-Z]+(?=$|-)")
+
+
+def fixed_session_hint(url: object) -> str:
+    """检测固化 RapIP/Resin 单次会话身份，返回模板化建议或空串。
+
+    这类用户名（如 admin-group-x-worker-01-session-984437f25e）是固化单次
+    身份：同 session 粘性出口、改 session 申请新 IP，但 worker 无法自动
+    换口。导入时给出 {session} 模板改写建议，让换口逻辑能自动铸造新身份。
+    """
+    username = ""
+    try:
+        username = unquote(urlsplit(str(url or "")).username or "")
+    except ValueError:
+        return ""
+    if not username or has_proxy_template(username):
+        return ""
+    if not SESSION_HINT_RE.search(username):
+        return ""
+    suggested = SESSION_HINT_RE.sub("-{session}-", username, count=1)
+    suggested = suggested.replace("--", "-").strip("-")
+    try:
+        parsed = urlsplit(str(url or ""))
+        host = parsed.hostname or ""
+        port = parsed.port
+        password = quote(unquote(parsed.password or ""), safe="")
+        if password:
+            netloc = f"{quote(suggested, safe='')}:{password}@{host}:{port}"
+        else:
+            netloc = f"{quote(suggested, safe='')}@{host}:{port}"
+        return f"{parsed.scheme}://{netloc}"
+    except ValueError:
+        return ""
 STATE_PATH = Path(
     os.environ.get("PROXY_POOL_STATE_FILE", str(ROOT / "log" / "proxy_pool.json"))
 )
@@ -199,6 +233,20 @@ def _item_usable_for_workers(item: dict) -> bool:
         # Kookeey 家宽不因风控冷却踢出；探测失败的 unhealthy 仍排除
         return status in {"healthy", "unknown", "cooldown"}
     return status == "healthy"
+
+
+def fallback_active(state: dict | None = None) -> bool:
+    """当前 worker 取口是否会回退 config 代理（面板池健康项为空时）。
+
+    供 /api/status 暴露，避免「以为在跑池内新代理、实际静默回退旧代理」。
+    """
+    if state is None:
+        with exclusive_file_lock(LOCK_PATH):
+            state, _ = _read_unlocked()
+            items = [dict(item) for item in state.get("items") or []]
+    else:
+        items = [dict(item) for item in state.get("items") or []]
+    return not any(_item_usable_for_workers(item) for item in items)
 
 
 def _ip_age_seconds(item: dict, now: datetime | None = None) -> float:
@@ -654,6 +702,11 @@ def read_proxy_pool(
         "errors": errors,
         "summary": summary,
         "items": items,
+        "fixed_session_hints": [
+            hint
+            for item in state["items"]
+            if (hint := fixed_session_hint(item["url"]))
+        ],
         "test_job": job,
         "legacy": _legacy_info(),
         "updated_at": state.get("updated_at") or "",
@@ -703,6 +756,7 @@ def import_proxies(values: object, *, source: str = "panel") -> dict:
 
     imported_ids = []
     duplicate_count = 0
+    fixed_session_hints = []
     with exclusive_file_lock(LOCK_PATH):
         state, _ = _read_unlocked()
         existing = {item["id"]: item for item in state["items"]}
@@ -723,6 +777,25 @@ def import_proxies(values: object, *, source: str = "panel") -> dict:
             if item:
                 existing[item_id] = item
                 imported_ids.append(item_id)
+                hint = fixed_session_hint(url)
+                if hint:
+                    # 提示串只掩码密码，保留 {session} 用户名引导改写；
+                    # redact_proxy 会连用户名一起脱敏，模板建议就失去意义了。
+                    try:
+                        _hp = urlsplit(hint)
+                        _hint_user = unquote(_hp.username or "")
+                        _masked = (
+                            f"{_hp.scheme}://{quote(_hint_user, safe='')}:***@"
+                            f"{_hp.hostname}:{_hp.port}"
+                        )
+                    except ValueError:
+                        _masked = hint
+                    fixed_session_hints.append(
+                        {
+                            "original": redact_proxy(url),
+                            "suggested_template": _masked,
+                        }
+                    )
         state["items"] = list(existing.values())
         _write_unlocked(state)
 
@@ -734,6 +807,7 @@ def import_proxies(values: object, *, source: str = "panel") -> dict:
             "duplicate_count": duplicate_count,
             "imported_ids": imported_ids,
             "errors": errors,
+            "fixed_session_hints": fixed_session_hints,
         }
     )
     return result
@@ -825,6 +899,28 @@ def worker_proxy_snapshot() -> dict:
         if changed:
             _write_unlocked(state)
     return {"configured": bool(state["items"]), "urls": urls}
+
+
+def pool_endpoints() -> set[str]:
+    """全部已配置代理的 host:port 集合（含冷却/禁用项）。
+
+    取口侧用它隔离历史可信身份：ip_health 里的成功身份可能属于旧端点，
+    当前池没有该端点时绝不允许跨端点复用，否则 worker 会静默跑回旧代理。
+    """
+    with exclusive_file_lock(LOCK_PATH):
+        state, _ = _read_unlocked()
+    endpoints: set[str] = set()
+    for item in state.get("items") or []:
+        url = str(item.get("url") or "")
+        try:
+            parsed = urlsplit(url)
+            host = (parsed.hostname or "").lower()
+            port = parsed.port
+        except ValueError:
+            continue
+        if host:
+            endpoints.add(f"{host}:{port}")
+    return endpoints
 
 
 def list_worker_proxies() -> list[str]:

@@ -49,6 +49,10 @@ def _seed_item(
 def test_pick_marks_in_use_and_excludes():
     with tempfile.TemporaryDirectory() as tmp:
         previous = _use_temp_pool(tmp)
+        import grok_register_ttk as register
+
+        previous_eps = register._managed_endpoint_set
+        register._managed_endpoint_set = lambda: set()
         try:
             pool._write_items(
                 [
@@ -71,12 +75,17 @@ def test_pick_marks_in_use_and_excludes():
             )
             assert pool.pick_usable("W4", frozenset({"10.0.0.9"})) is None
         finally:
+            register._managed_endpoint_set = previous_eps
             pool._POOL_FILE = previous
 
 
 def test_pick_skips_unusable_expired_and_preserves_usable():
     with tempfile.TemporaryDirectory() as tmp:
         previous = _use_temp_pool(tmp)
+        import grok_register_ttk as register
+
+        previous_eps = register._managed_endpoint_set
+        register._managed_endpoint_set = lambda: set()
         try:
             pool._write_items(
                 [
@@ -97,6 +106,7 @@ def test_pick_skips_unusable_expired_and_preserves_usable():
             assert picked is not None
             assert picked["exit_ip"] == "10.0.0.3"
         finally:
+            register._managed_endpoint_set = previous_eps
             pool._POOL_FILE = previous
 
 

@@ -77,6 +77,7 @@ from secure_files import (
 )
 from webui.proxy_store import (
     IP_FRESH_SECONDS as _PROXY_IP_FRESH_SECONDS,
+    pool_endpoints as _managed_pool_endpoints,
     datacenter_filter_enabled as _datacenter_filter_enabled,
     is_datacenter_org as _is_datacenter_org,
     mark_proxy_used as _mark_managed_proxy_used,
@@ -998,6 +999,13 @@ def pick_proxy_for_worker(worker_id: int, rotate_idx: int = 0) -> str:
             "proxy_fallback_to_local", False
         ):
             raise RuntimeError("面板代理池没有健康且启用的代理，请先检测或等待冷却结束")
+        if _proxy_pool_source == "managed-empty" and config.get(
+            "proxy_fallback_to_local", False
+        ):
+            cli_log(
+                "[!] [IP策略] 面板代理池为空，已回退本地 config 代理；"
+                "请检测/补充代理池，否则出口与池内数据不一致"
+            )
         # 回退本地网络：config.proxy 可用则走本地代理；留空则浏览器直连
         return str(config.get("proxy", "") or "").strip()
     wid = max(0, int(worker_id))
@@ -1016,7 +1024,7 @@ def pick_proxy_for_worker(worker_id: int, rotate_idx: int = 0) -> str:
     trusted_candidates = []
     if trusted_first:
         try:
-            trusted_candidates = trusted_pick_candidates()
+            trusted_candidates = _filter_trusted_by_pool(trusted_pick_candidates())
         except Exception:
             trusted_candidates = []
 
@@ -1087,8 +1095,9 @@ def pick_proxy_for_worker(worker_id: int, rotate_idx: int = 0) -> str:
         if not selected:
             # 池内全空：优先复用注册成功过的可信出口（固定身份）。
             # resin 租期内会话存活即可直接出号，避开随机 sticky 风控抽奖。
+            # 只允许当前池端点的可信身份，防止静默跑回旧代理。
             try:
-                for e in trusted_pick_candidates():
+                for e in _filter_trusted_by_pool(trusted_pick_candidates()):
                     ip = str(e.get("ip") or "")
                     url = str(e.get("best_identity") or "")
                     if not ip or not url or ip in bad:
@@ -1332,7 +1341,7 @@ def trusted_priority_active() -> bool:
     threshold = trusted_priority_min()
     if threshold <= 0:
         return False
-    return len(trusted_pick_candidates()) >= threshold
+    return len(_filter_trusted_by_pool(trusted_pick_candidates())) >= threshold
 
 
 def trusted_pick_candidates() -> list:
@@ -1364,14 +1373,55 @@ def trusted_pick_candidates() -> list:
     return exits
 
 
+def _managed_endpoint_set() -> set[str]:
+    """当前面板代理池的全部 host:port（含禁用/冷却项）。"""
+    try:
+        return _managed_pool_endpoints()
+    except Exception:
+        return set()
+
+
+def _filter_trusted_by_pool(candidates: list, endpoints: set[str] | None = None) -> list:
+    """可信出口按端点过滤：历史身份必须属于当前池的 host:port。
+
+    背景：可信池来自 log/ip_health.json 的历史成功记录。面板代理池换到
+    新端点后，取口绝不能静默回退旧端点的固化身份（否则导入的新代理永远
+    不生效）。managed 池为空时不做过滤（保留直跑 config 代理的既有路径，
+    由池空回退逻辑接管）。
+    """
+    if not candidates:
+        return []
+    if endpoints is None:
+        endpoints = _managed_endpoint_set()
+    if not endpoints:
+        return candidates
+
+    def _endpoint_of(url: str) -> str:
+        try:
+            from urllib.parse import urlsplit
+
+            parsed = urlsplit(str(url or ""))
+            host = (parsed.hostname or "").lower()
+            port = parsed.port
+        except ValueError:
+            return ""
+        return f"{host}:{port}" if host else ""
+
+    return [
+        e for e in candidates
+        if _endpoint_of(str(e.get("best_identity") or "")) in endpoints
+    ]
+
+
 def has_alternative_exit(current_ip: str) -> bool:
     """是否存在当前出口之外的可立即取用出口（可信池或可用池）。"""
     current = str(current_ip or "").strip()
+    blocked: set = set()
     try:
         from webui.ip_health import bad_ips, cooling_ips
 
-        blocked = bad_ips() | cooling_ips()
-        for e in trusted_pick_candidates():
+        blocked = set(bad_ips() | cooling_ips())
+        for e in _filter_trusted_by_pool(trusted_pick_candidates()):
             ip = str(e.get("ip") or "")
             if ip and ip != current and ip not in blocked:
                 return True
@@ -1425,6 +1475,7 @@ def rotate_browser_to_new_exit(
         pass
     prefer_trusted = trusted_priority_active()
     pool_tries = 0
+    managed_endpoints = _managed_endpoint_set()
     while pool_tries < 3:
         item = ip_ready_pool.pick_usable(
             f"W{worker_id + 1}",
@@ -1444,6 +1495,21 @@ def rotate_browser_to_new_exit(
             # 说明无法重建会话，标记后跳过。
             ip_ready_pool.demote_trusted_exit(item.get("exit_ip") or "", reason="no-identity")
             tried_ips.add(item.get("exit_ip") or "")
+            continue
+        try:
+            from urllib.parse import urlsplit as _us
+
+            _p = _us(proxy)
+            _ep = f"{(_p.hostname or '').lower()}:{_p.port}"
+        except ValueError:
+            _ep = ""
+        if managed_endpoints and _ep and _ep not in managed_endpoints:
+            # 可用池残留了旧端点的探测身份：弃用，防止换口静默跑回旧代理。
+            ip_ready_pool.remove_item(item.get("id") or "")
+            tried_ips.add(item.get("exit_ip") or "")
+            log_callback(
+                f"[!] [IP策略] 池身份端点 {_ep} 不在当前代理池，弃用换下一个"
+            )
             continue
         set_thread_proxy(proxy)
         log_callback(
