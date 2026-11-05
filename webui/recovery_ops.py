@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -42,6 +43,12 @@ PID_FILE = LOG_DIR / "recovery.pid"
 RECOVERY_SCRIPT = ROOT / "sso_to_auth_json.py"
 VENV_PY = runtime_python(ROOT)
 CONFIG_FILE = ROOT / "config.json"
+
+# /api/recovery 的账号目录扫描受面板轮询驱动，6 万+ 账号文件全量读一次
+# 就要 40s+；签名盲区兜底的 TTL 保证原地改写最迟 64s 被看到。
+_STATUS_LOCK = threading.Lock()
+_STATUS_CACHE: dict = {"signature": None, "built_at": 0.0, "payload": None}
+_STATUS_TTL_SECONDS = 64.0
 
 
 def _scoped_files(root_file: Path) -> list[Path]:
@@ -136,6 +143,26 @@ def _account_records() -> dict[str, str]:
     return records
 
 
+def _dir_signature() -> tuple:
+    """廉价嗅探账号/CPA 目录变化：根目录 mtime + 任务目录 mtime 之和。"""
+    parts = []
+    for directory in (ACCOUNTS_DIR, CPA_DIR):
+        try:
+            parts.append(int(directory.stat().st_mtime_ns))
+        except OSError:
+            parts.append(-1)
+    tasks_root = ACCOUNTS_DIR / "tasks"
+    try:
+        parts.append(sum(
+            entry.stat().st_mtime_ns
+            for entry in tasks_root.iterdir()
+            if entry.is_dir()
+        ))
+    except OSError:
+        parts.append(-1)
+    return tuple(parts)
+
+
 def _cpa_emails() -> set[str]:
     emails: set[str] = set()
     if not CPA_DIR.is_dir():
@@ -181,6 +208,17 @@ def _read_report() -> dict:
 
 
 def recovery_status() -> dict:
+    now = time.time()
+    signature = _dir_signature()
+    with _STATUS_LOCK:
+        cached = _STATUS_CACHE
+        fresh = (
+            cached.get("payload") is not None
+            and cached.get("signature") == signature
+            and now - float(cached.get("built_at") or 0) <= _STATUS_TTL_SECONDS
+        )
+        if fresh:
+            return dict(cached["payload"])
     pending = sum(_nonempty_line_count(path) for path in _pending_files())
     all_records = _account_records()
     cpa_emails = _cpa_emails()
@@ -190,7 +228,7 @@ def recovery_status() -> dict:
         if not email or email not in cpa_emails
     )
     jobs = find_managed_processes(ROOT, ("sso_to_auth_json.py",))
-    return {
+    payload = {
         "ok": True,
         "running": bool(jobs),
         "pid": jobs[0]["pid"] if jobs else None,
@@ -202,6 +240,11 @@ def recovery_status() -> dict:
         ),
         "last_report": _read_report(),
     }
+    with _STATUS_LOCK:
+        _STATUS_CACHE.update(
+            {"signature": signature, "built_at": now, "payload": payload}
+        )
+    return dict(payload)
 
 
 def start_recovery(scope: str = "pending") -> dict:
