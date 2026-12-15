@@ -1089,6 +1089,8 @@ def pick_proxy_for_worker(worker_id: int, rotate_idx: int = 0) -> str:
                 (-_age(cand), idx, cand)
                 for idx, cand in enumerate(pool)
                 if cand not in others
+                and str((by_url.get(cand) or {}).get("exit_ip") or "").strip()
+                not in bad
             ]
             leftovers.sort()
             selected = leftovers[0][2] if leftovers else ""

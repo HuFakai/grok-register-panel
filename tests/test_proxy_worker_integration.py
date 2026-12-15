@@ -261,6 +261,56 @@ def test_pick_proxy_prefers_ip_unused_for_40_minutes():
             register.config["proxy"] = previous_proxy
 
 
+def test_pick_proxy_leftovers_skips_banned_ip():
+    """可用池紧张触发 leftovers 兜底时，仍必须跳过已拉黑出口。"""
+    from datetime import datetime, timezone
+    from unittest import mock
+
+    previous_paths = (
+        proxy_store.STATE_PATH,
+        proxy_store.LOCK_PATH,
+        proxy_store.LEGACY_PATH,
+    )
+    previous_proxy = register.config.get("proxy")
+    with tempfile.TemporaryDirectory() as temp:
+        base = Path(temp)
+        try:
+            proxy_store.STATE_PATH = base / "log" / "proxy_pool.json"
+            proxy_store.LOCK_PATH = base / "log" / "proxy_pool.json.lock"
+            proxy_store.LEGACY_PATH = base / "proxies.txt"
+            register.config["proxy"] = "http://legacy.example:7890"
+            imported = proxy_store.import_proxies("127.0.0.1:8003\n127.0.0.1:8004")
+            for offset, item in enumerate(imported["items"]):
+                proxy_store._apply_probe_result(
+                    item["id"],
+                    {
+                        "ok": True,
+                        "exit_ip": f"203.0.113.{offset + 1}",
+                        "asn": 64510 + offset,
+                        "asn_org": "Home",
+                        "latency_ms": 100,
+                        "checked_at": "2026-08-15T00:00:00Z",
+                    },
+                )
+            state = json.loads(proxy_store.STATE_PATH.read_text(encoding="utf-8"))
+            now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            for item in state["items"]:
+                item["last_used_at"] = now
+            proxy_store.STATE_PATH.write_text(json.dumps(state), encoding="utf-8")
+            register.release_proxy_lease()
+            with mock.patch(
+                "webui.ip_health.bad_ips", return_value={"203.0.113.1"}
+            ), mock.patch(
+                "webui.ip_health.cooling_ips", return_value=set()
+            ), mock.patch.object(register, "trusted_priority_active", return_value=False):
+                picked = register.pick_proxy_for_worker(0, 0)
+            assert picked.endswith(":8004")
+        finally:
+            register.release_proxy_lease()
+            proxy_store.STATE_PATH, proxy_store.LOCK_PATH, proxy_store.LEGACY_PATH = previous_paths
+            register.config["proxy"] = previous_proxy
+
+
 def test_reserve_signup_submit_slot_staggers():
     register._next_submit_at = 0.0
     first = register.reserve_signup_submit_slot(7)
