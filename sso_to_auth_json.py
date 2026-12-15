@@ -713,6 +713,13 @@ def _discover_action_ids_from_js(session, html: str, base_url: str = "https://ac
 
 def _new_sso_session(sso_cookie: str, proxy: str = ""):
     """创建带 SSO cookie 的 curl_cffi Session。"""
+    if proxy:
+        try:
+            from proxy_protocol_runtime import effective_proxy_url
+
+            proxy = effective_proxy_url(proxy)
+        except Exception as exc:
+            raise RuntimeError(f"高级代理运行时不可用: {exc}") from exc
     proxies = {"http": proxy, "https": proxy} if proxy else None
     s = requests.Session()
     if proxies:
@@ -1969,6 +1976,13 @@ def upload_cpa_auth_remote(
 
     name = cpa_auth_filename(record)
     url = f"{base}/v0/management/auth-files"
+    if proxy:
+        try:
+            from proxy_protocol_runtime import effective_proxy_url
+
+            proxy = effective_proxy_url(proxy)
+        except Exception as exc:
+            raise RuntimeError(f"高级代理运行时不可用: {exc}") from exc
     proxies = {"http": proxy, "https": proxy} if proxy else None
     resp = requests.post(
         url,

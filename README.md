@@ -264,6 +264,8 @@ python grok_register_ttk.py
 ### 外部代理池
 
 - 支持单条或批量粘贴 `http://user:pass@host:port`、`host:port:user:pass`，也兼容 HTTPS / SOCKS URL
+- 支持粘贴整段 Base64 订阅文本，或通过面板“订阅地址”拉取 VLESS / VMess / Trojan / Hysteria2 / TUIC / Shadowsocks 节点（明文或 Base64 列表）；订阅 Token 只保存在本机 `log/proxy_subscription.json`（0600），接口和界面仅显示脱敏地址
+- 高级协议节点按需由本机 `sing-box` 转成临时本地 HTTP 端点（查找顺序：`PROXY_SINGBOX_PATH`、`config.proxy_singbox_path`、`bin/sing-box`、`PATH`）；`proxy_protocol_backend=native-only` 可关闭该路径；进程缓存上限与空闲回收分别由 `proxy_runtime_cache_max`（默认 16）和 `proxy_runtime_idle_ttl_sec`（默认 120 秒）控制
 - 导入时规范化并去重，随后后台并发探活；GET 接口轮询检测进度
 - 明细采用服务端分页，每页可选 25 / 50 / 100 / 200 条；支持本页全选、跨页保留选择、批量检测和批量删除
 - 一次检测超过 200 条时自动按每批最多 200 条顺序执行，例如 498 条会拆成 `200 + 200 + 98`
@@ -279,11 +281,13 @@ python grok_register_ttk.py
 macOS 从安装到 Resin、CPA、grok2api 导入的完整说明见
 [docs/MAC_LOCAL_START.md](docs/MAC_LOCAL_START.md)。
 
-#### 使用 Resin 订阅出口
+#### 使用订阅出口（Resin / 机场订阅）
 
-本项目不直接解析 VLESS、Trojan、Hysteria2 等订阅节点；应由 Resin 订阅、刷新和
-健康检查节点，本项目连接 Resin 提供的 HTTP 正向代理入口。Camoufox/Firefox 不支持
-带用户名密码认证的 SOCKS5 代理，因此 Resin 开启强制认证时必须使用 `http://`。
+面板“外部代理池”支持直接填写订阅地址导入 VLESS / VMess / Trojan / Hysteria2 /
+TUIC / Shadowsocks 节点；高级协议由本机 `sing-box` 按需转成本地 HTTP 端点，未安装
+可将 `sing-box` 放到 `bin/sing-box` 或设置 `PROXY_SINGBOX_PATH`。Resin 的 HTTP
+正向代理入口仍走原生路径，Camoufox/Firefox 不支持带用户名密码认证的 SOCKS5 代理，
+因此 Resin 开启强制认证时必须使用 `http://`。
 Resin 在远端服务器
 仅监听 `127.0.0.1:2260` 时，可在本机先建立隧道：
 

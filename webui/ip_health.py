@@ -467,6 +467,9 @@ def verify_exit_session(e: dict, timeout: float = 8.0) -> tuple:
     if not url:
         return False, ""
     try:
+        from proxy_protocol_runtime import effective_proxy_url
+
+        url = effective_proxy_url(url)
         r = requests.get("http://checkip.amazonaws.com/",
                          proxies={"http": url, "https": url}, timeout=timeout)
         cur = r.text.strip()

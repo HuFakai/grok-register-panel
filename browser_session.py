@@ -589,6 +589,12 @@ def _resolve_proxy_exit_ip(proxy_str: str, timeout: float = 8.0, log_callback=No
     proxy_str = (proxy_str or "").strip()
     if not proxy_str:
         raise RuntimeError("代理为空，无法探测出口 IP")
+    try:
+        from proxy_protocol_runtime import effective_proxy_url
+
+        proxy_str = effective_proxy_url(proxy_str)
+    except Exception as exc:
+        raise RuntimeError(f"高级代理运行时不可用: {redact_log_line(str(exc))}") from exc
     urls = (
         "https://api.ipify.org",
         "https://checkip.amazonaws.com",
@@ -817,20 +823,28 @@ def create_browser_options(unique_profile=True) -> dict:
     # 住宅 sticky 稍慢就 Failed to get IP → 浏览器启动失败。
     # 这里预解析成功后传 geoip="x.x.x.x"，跳过库内 5s 探测。
     proxies = _proxies()
-    proxy = str(proxies.get("https") or proxies.get("http") or "").strip()
-    if proxy:
-        network_proxy = meter_proxy_url(proxy)
+    source_proxy = str(proxies.get("https") or proxies.get("http") or "").strip()
+    if source_proxy:
+        try:
+            from proxy_protocol_runtime import effective_proxy_url
+
+            effective_proxy = effective_proxy_url(source_proxy)
+        except Exception as exc:
+            raise RuntimeError(
+                f"高级代理运行时不可用: {redact_log_line(str(exc))}"
+            ) from exc
+        network_proxy = meter_proxy_url(effective_proxy)
         opts["proxy"] = _build_camoufox_proxy(network_proxy)
         try:
             exit_ip = _resolve_proxy_exit_ip(network_proxy, timeout=8.0)
             blocked, meta = is_blocked_exit_ip(exit_ip)
             if blocked:
-                set_exit_context(proxy=proxy, exit_ip=exit_ip)
+                set_exit_context(proxy=source_proxy, exit_ip=exit_ip)
                 raise RuntimeError(
                     f"出口IP命中黑名单，将换 sticky: ip={exit_ip} {meta}"
                 )
             opts["geoip"] = exit_ip
-            set_exit_context(proxy=proxy, exit_ip=exit_ip)
+            set_exit_context(proxy=source_proxy, exit_ip=exit_ip)
             # 把 ISP 摘要挂到 tls 方便结果日志
             try:
                 _tls.exit_meta = meta
@@ -840,7 +854,7 @@ def create_browser_options(unique_profile=True) -> dict:
             # 已是我们的 RuntimeError 直接抛；探测失败也清空
             if "出口IP命中黑名单" in str(ip_exc):
                 raise
-            set_exit_context(proxy=proxy, exit_ip="")
+            set_exit_context(proxy=source_proxy, exit_ip="")
             raise RuntimeError(
                 f"代理不可用或过慢，无法解析出口 IP（将换 sticky）: {redact_log_line(str(ip_exc))}"
             ) from ip_exc

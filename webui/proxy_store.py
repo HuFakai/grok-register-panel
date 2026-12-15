@@ -12,10 +12,17 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import quote, unquote, urljoin, urlsplit
 
 try:
     from secure_files import atomic_write_json, exclusive_file_lock
+    from proxy_protocols import (
+        ADVANCED_SCHEMES,
+        ProxyProtocolError,
+        parse_proxy_line,
+        parse_subscription_source,
+    )
+    from proxy_protocol_runtime import effective_proxy_url
     from proxy_templates import (
         expand_proxy_template,
         has_proxy_template,
@@ -30,6 +37,13 @@ except ImportError:  # running from webui/
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
     from secure_files import atomic_write_json, exclusive_file_lock
+    from proxy_protocols import (
+        ADVANCED_SCHEMES,
+        ProxyProtocolError,
+        parse_proxy_line,
+        parse_subscription_source,
+    )
+    from proxy_protocol_runtime import effective_proxy_url
     from proxy_templates import (
         expand_proxy_template,
         has_proxy_template,
@@ -79,8 +93,18 @@ STATE_PATH = Path(
 )
 LOCK_PATH = STATE_PATH.with_suffix(STATE_PATH.suffix + ".lock")
 LEGACY_PATH = Path(os.environ.get("PROXY_POOL_LEGACY_FILE", str(ROOT / "proxies.txt")))
+SUBSCRIPTION_STATE_PATH = Path(
+    os.environ.get(
+        "PROXY_SUBSCRIPTION_STATE_FILE",
+        str(ROOT / "log" / "proxy_subscription.json"),
+    )
+)
+SUBSCRIPTION_LOCK_PATH = SUBSCRIPTION_STATE_PATH.with_suffix(
+    SUBSCRIPTION_STATE_PATH.suffix + ".lock"
+)
+SUBSCRIPTION_MAX_BYTES = 2 << 20
 
-ALLOWED_SCHEMES = {"http", "https", "socks5", "socks5h"}
+ALLOWED_SCHEMES = {"http", "https", "socks5", "socks5h"} | set(ADVANCED_SCHEMES)
 ALLOWED_STATUSES = {"unknown", "healthy", "unhealthy", "cooldown"}
 MAX_IMPORT_ITEMS = 500
 MAX_TEST_ITEMS = 200
@@ -398,6 +422,20 @@ def normalize_proxy(value: object) -> str:
     if any(char.isspace() for char in raw):
         raise ProxyValidationError("代理地址不能包含空白字符")
 
+    if "://" in raw:
+        try:
+            scheme = (urlsplit(raw).scheme or "").lower()
+        except ValueError as exc:
+            raise ProxyValidationError("无法解析代理地址") from exc
+        if scheme in ADVANCED_SCHEMES:
+            try:
+                descriptor = parse_proxy_line(raw)
+            except ProxyProtocolError as exc:
+                raise ProxyValidationError(
+                    f"高级代理节点无效: {exc}"
+                ) from exc
+            return descriptor.raw_uri.strip()
+
     if "://" not in raw:
         parts = raw.split(":")
         if len(parts) == 2:
@@ -423,11 +461,13 @@ def normalize_proxy(value: object) -> str:
         parsed = urlsplit(raw)
         scheme = parsed.scheme.lower()
         if scheme not in ALLOWED_SCHEMES:
-            raise ProxyValidationError("仅支持 http、https、socks5、socks5h")
+            raise ProxyValidationError(
+                "仅支持 http、https、socks5、socks5h 及 VLESS/VMess/Trojan/Hysteria2/TUIC/SS"
+            )
         if not parsed.hostname:
             raise ProxyValidationError("缺少代理主机")
-        if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
-            raise ProxyValidationError("代理地址不能包含路径、查询参数或片段")
+        if parsed.path not in ("", "/") or parsed.query:
+            raise ProxyValidationError("代理地址不能包含路径或查询参数")
         try:
             port = parsed.port
         except ValueError as exc:
@@ -458,7 +498,29 @@ def normalize_proxy(value: object) -> str:
 
 
 def _proxy_id(url: str) -> str:
+    try:
+        if (urlsplit(url).scheme or "").lower() in ADVANCED_SCHEMES:
+            return parse_proxy_line(url).node_id
+    except Exception:
+        pass
     return hashlib.sha256(url.encode("utf-8")).hexdigest()[:20]
+
+
+def _proxy_meta(url: object) -> tuple[str, str]:
+    raw = str(url or "")
+    try:
+        parsed = urlsplit(raw)
+        scheme = (parsed.scheme or "").lower()
+        name = unquote(parsed.fragment or "")
+    except ValueError:
+        return "", ""
+    if scheme in ADVANCED_SCHEMES:
+        try:
+            descriptor = parse_proxy_line(raw)
+            return descriptor.protocol, descriptor.name or name
+        except ProxyProtocolError:
+            pass
+    return scheme, name
 
 
 def _default_state() -> dict:
@@ -488,9 +550,12 @@ def _normalize_item(raw: object) -> dict | None:
     except (TypeError, ValueError):
         latency = None
     created_at = str(raw.get("created_at") or "").strip() or _utc_now()
+    protocol, name = _proxy_meta(url)
     return {
         "id": _proxy_id(url),
         "url": url,
+        "protocol": protocol or _clean_text(raw.get("protocol"), 16),
+        "name": _clean_text(raw.get("name") or name, 120),
         "enabled": bool(raw.get("enabled", True)),
         "status": status,
         "exit_ip": _clean_text(raw.get("exit_ip"), 64),
@@ -588,13 +653,17 @@ def _public_item(item: dict, testing_ids: set[str], now: datetime) -> dict:
     if cooldown_until and cooldown_until > now:
         remaining = max(0, int((cooldown_until - now).total_seconds()))
     parsed = urlsplit(item["url"])
+    scheme = (parsed.scheme or "").lower()
+    protocol = str(item.get("protocol") or scheme or "")
     return {
         "id": item["id"],
         "display_url": redact_proxy(item["url"]),
-        "scheme": parsed.scheme,
+        "scheme": scheme,
+        "protocol": protocol,
+        "name": item.get("name") or "",
         "host": parsed.hostname or "",
         "port": parsed.port,
-        "has_auth": parsed.username is not None,
+        "has_auth": parsed.username is not None or scheme in ADVANCED_SCHEMES,
         "is_template": has_proxy_template(item["url"]),
         "enabled": item["enabled"],
         "status": "testing" if item["id"] in testing_ids else item["status"],
@@ -669,6 +738,9 @@ def read_proxy_pool(
             and item["enabled"]
             and item["stored_status"] == "healthy"
         ),
+        "advanced": sum(
+            1 for item in all_items if item.get("protocol") in ADVANCED_SCHEMES
+        ),
     }
     pagination = None
     items = all_items
@@ -709,6 +781,7 @@ def read_proxy_pool(
         ],
         "test_job": job,
         "legacy": _legacy_info(),
+        "subscription": subscription_info(),
         "updated_at": state.get("updated_at") or "",
         "mtime": mtime,
         **({"pagination": pagination} if pagination is not None else {}),
@@ -725,6 +798,14 @@ def _input_lines(values: object) -> list[str]:
 
 def import_proxies(values: object, *, source: str = "panel") -> dict:
     lines = _input_lines(values)
+    if isinstance(values, str):
+        raw_text = values.lstrip("\ufeff").strip()
+        if raw_text and "://" not in raw_text:
+            try:
+                parsed_source = parse_subscription_source(raw_text)
+                lines = [node.raw_uri for node in parsed_source.nodes]
+            except ProxyProtocolError:
+                pass
     candidates = []
     errors = []
     seen = set()
@@ -740,9 +821,10 @@ def import_proxies(values: object, *, source: str = "panel") -> dict:
         except ProxyValidationError as exc:
             errors.append({"line": line_number, "error": str(exc)})
             continue
-        if normalized in seen:
+        normalized_id = _proxy_id(normalized)
+        if normalized_id in seen:
             continue
-        seen.add(normalized)
+        seen.add(normalized_id)
         candidates.append(normalized)
 
     if not candidates:
@@ -819,6 +901,201 @@ def import_legacy_proxies() -> dict:
     except OSError as exc:
         return {"ok": False, "error": _clean_text(exc), "imported_count": 0}
     return import_proxies(text, source="proxies.txt")
+
+
+def redact_subscription_url(url: object) -> str:
+    """Mask the subscription token while keeping the host visible."""
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlsplit(raw)
+        host = parsed.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        netloc = f"{host}:{parsed.port}" if parsed.port else host
+        path = parsed.path or ""
+        return f"{parsed.scheme}://{netloc}{path}" + ("?***" if parsed.query else "")
+    except ValueError:
+        return "***"
+
+
+def subscription_info() -> dict:
+    try:
+        data = json.loads(SUBSCRIPTION_STATE_PATH.read_text(encoding="utf-8") or "{}")
+    except Exception:
+        data = {}
+    url = str(data.get("url") or "").strip()
+    return {
+        "configured": bool(url),
+        "url": redact_subscription_url(url) if url else "",
+        "updated_at": str(data.get("updated_at") or ""),
+        "protocol_counts": dict(data.get("protocol_counts") or {}),
+        "total_nodes": int(data.get("total_nodes") or 0),
+        "imported_count": int(data.get("imported_count") or 0),
+        "last_error": _clean_text(data.get("last_error") or ""),
+    }
+
+
+def _save_subscription_state(
+    url: str,
+    *,
+    protocol_counts: dict | None = None,
+    total_nodes: int = 0,
+    imported_count: int = 0,
+    last_error: str = "",
+) -> None:
+    data = {
+        "url": str(url or "").strip(),
+        "updated_at": _utc_now(),
+        "protocol_counts": dict(protocol_counts or {}),
+        "total_nodes": int(total_nodes or 0),
+        "imported_count": int(imported_count or 0),
+        "last_error": _clean_text(last_error),
+    }
+    with exclusive_file_lock(SUBSCRIPTION_LOCK_PATH):
+        atomic_write_json(SUBSCRIPTION_STATE_PATH, data)
+
+
+def fetch_subscription_text(url: object, timeout: float = 30.0) -> str:
+    """Fetch a subscription URL server-side with bounded redirects and size."""
+    current = str(url or "").strip()
+    if not current:
+        raise ProxyValidationError("订阅地址为空")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in current):
+        raise ProxyValidationError("订阅地址包含控制字符")
+
+    def _validate(target: str) -> None:
+        try:
+            parsed = urlsplit(target)
+        except ValueError as exc:
+            raise ProxyValidationError("订阅地址无法解析") from exc
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ProxyValidationError("订阅必须是有效的 http/https 地址")
+        try:
+            port = parsed.port
+        except ValueError as exc:
+            raise ProxyValidationError("订阅端口无效") from exc
+        if port is not None and not 1 <= port <= 65535:
+            raise ProxyValidationError("订阅端口必须在 1-65535 之间")
+
+    _validate(current)
+    try:
+        from curl_cffi import requests as curl_requests
+    except Exception:
+        curl_requests = None
+
+    for redirect_count in range(4):
+        try:
+            if curl_requests is not None:
+                response = curl_requests.get(
+                    current,
+                    timeout=timeout,
+                    allow_redirects=False,
+                    impersonate="chrome",
+                    proxies={},
+                    headers={"Accept": "text/plain, text/*;q=0.9, */*;q=0.1"},
+                )
+                status = int(getattr(response, "status_code", 0) or 0)
+                headers = dict(getattr(response, "headers", {}) or {})
+                content = bytes(getattr(response, "content", b"") or b"")
+            else:
+                import urllib.request
+
+                request = urllib.request.Request(
+                    current,
+                    headers={
+                        "Accept": "text/plain, text/*;q=0.9, */*;q=0.1",
+                        "User-Agent": "GrokRegisterPanel/1",
+                    },
+                )
+                opener = urllib.request.build_opener(
+                    urllib.request.ProxyHandler({})
+                )
+                try:
+                    response = opener.open(request, timeout=timeout)
+                    status = int(response.status)
+                    headers = dict(response.headers.items())
+                    content = response.read(SUBSCRIPTION_MAX_BYTES + 1)
+                except urllib.error.HTTPError as exc:
+                    status = int(exc.code)
+                    headers = dict(exc.headers.items())
+                    content = exc.read(SUBSCRIPTION_MAX_BYTES + 1)
+        except ProxyValidationError:
+            raise
+        except Exception as exc:
+            raise ProxyValidationError(f"订阅请求失败: {_clean_text(exc)}") from exc
+
+        if status in (301, 302, 303, 307, 308):
+            if redirect_count >= 3:
+                raise ProxyValidationError("订阅重定向次数超过 3 次")
+            location = ""
+            for key, value in headers.items():
+                if str(key).lower() == "location":
+                    location = str(value or "").strip()
+                    break
+            if not location:
+                raise ProxyValidationError("订阅重定向缺少 Location")
+            current = urljoin(current, location)
+            _validate(current)
+            continue
+        if not 200 <= status < 300:
+            raise ProxyValidationError(f"订阅返回 HTTP {status}")
+        if len(content) > SUBSCRIPTION_MAX_BYTES:
+            raise ProxyValidationError("订阅内容超过 2 MiB 限制")
+        try:
+            return content.decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise ProxyValidationError("订阅内容不是有效 UTF-8") from exc
+    raise ProxyValidationError("订阅重定向次数超过限制")
+
+
+def import_subscription(url: object) -> dict:
+    raw_url = str(url or "").strip()
+    try:
+        text = fetch_subscription_text(raw_url)
+        parsed = parse_subscription_source(text)
+    except (ProxyValidationError, ProxyProtocolError) as exc:
+        try:
+            _save_subscription_state(raw_url, last_error=str(exc))
+        except Exception:
+            pass
+        return {"ok": False, "error": _clean_text(exc), "imported_count": 0}
+
+    nodes = [node.raw_uri for node in parsed.nodes]
+    result = import_proxies(nodes, source="subscription")
+    if result.get("ok"):
+        _save_subscription_state(
+            raw_url,
+            protocol_counts=parsed.protocol_counts,
+            total_nodes=len(parsed.nodes),
+            imported_count=int(result.get("imported_count") or 0),
+        )
+        result["protocol_counts"] = dict(parsed.protocol_counts)
+        result["subscription_parse"] = parsed.as_dict()
+    else:
+        _save_subscription_state(
+            raw_url,
+            protocol_counts=parsed.protocol_counts,
+            total_nodes=len(parsed.nodes),
+            last_error=str(result.get("error") or ""),
+        )
+    result["subscription"] = subscription_info()
+    return result
+
+
+def refresh_subscription() -> dict:
+    info = subscription_info()
+    if not info.get("configured"):
+        return {"ok": False, "error": "尚未保存订阅地址", "imported_count": 0}
+    try:
+        data = json.loads(SUBSCRIPTION_STATE_PATH.read_text(encoding="utf-8") or "{}")
+    except Exception:
+        data = {}
+    url = str(data.get("url") or "").strip()
+    if not url:
+        return {"ok": False, "error": "尚未保存订阅地址", "imported_count": 0}
+    return import_subscription(url)
 
 
 def update_proxy(proxy_id: str, *, enabled: object | None = None) -> dict:
@@ -1045,6 +1322,7 @@ def _parse_probe_payload(payload: object) -> tuple[str, int | None, str]:
 def probe_xai_signup(url: object, timeout: float = DEFAULT_TEST_TIMEOUT, *, http_get=None) -> str:
     """Require the proxy to reach the actual registration page, not only an IP API."""
     normalized = normalize_proxy(url)
+    effective = effective_proxy_url(normalized)
     timeout = max(2.0, min(float(timeout), 20.0))
     from connectivity import check_xai_signup
 
@@ -1056,7 +1334,7 @@ def probe_xai_signup(url: object, timeout: float = DEFAULT_TEST_TIMEOUT, *, http
             kwargs["timeout"] = min(float(kwargs.get("timeout", timeout)), timeout)
             return curl_requests.get(target, **kwargs)
 
-    _name, ok, detail = check_xai_signup(normalized, http_get)
+    _name, ok, detail = check_xai_signup(effective, http_get)
     if not ok:
         raise RuntimeError(f"xAI 注册页不可用: {detail}")
     return detail
@@ -1069,12 +1347,16 @@ def probe_proxy(url: object, timeout: float = DEFAULT_TEST_TIMEOUT) -> dict:
         normalized,
         identity=f"probe-{int(time.time())}",
     )
+    try:
+        effective = effective_proxy_url(normalized)
+    except Exception as exc:
+        raise RuntimeError(_probe_error_message(exc)) from exc
     timeout = max(2.0, min(float(timeout), 20.0))
     import requests
 
     session = requests.Session()
     session.trust_env = False
-    proxies = {"http": normalized, "https": normalized}
+    proxies = {"http": effective, "https": effective}
     endpoints = (
         "https://ipwho.is/",
         "https://ipinfo.io/json",
@@ -1109,7 +1391,7 @@ def probe_proxy(url: object, timeout: float = DEFAULT_TEST_TIMEOUT) -> dict:
             last_error = exc
     if result is None:
         raise RuntimeError(_probe_error_message(last_error))
-    probe_xai_signup(normalized, timeout=timeout)
+    probe_xai_signup(effective, timeout=timeout)
     return result
 
 

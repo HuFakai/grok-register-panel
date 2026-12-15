@@ -48,8 +48,11 @@ try:
         fallback_active,
         import_legacy_proxies,
         import_proxies,
+        import_subscription,
         read_proxy_pool,
+        refresh_subscription,
         start_proxy_tests,
+        subscription_info,
         update_proxy,
     )
     from webui.email_domain_store import (
@@ -101,8 +104,11 @@ except ImportError:  # running as script from webui/
         fallback_active,
         import_legacy_proxies,
         import_proxies,
+        import_subscription,
         read_proxy_pool,
+        refresh_subscription,
         start_proxy_tests,
+        subscription_info,
         update_proxy,
     )
     from email_domain_store import (  # type: ignore
@@ -1748,6 +1754,33 @@ HTML = r"""<!DOCTYPE html>
   .proxy-import-actions { display: flex; flex-direction: column; justify-content: space-between; gap: 12px; }
   .proxy-import-actions .button-group { justify-content: flex-start; }
   .proxy-format { margin: 0; color: var(--muted); font-size: 11px; line-height: 1.6; }
+  .proxy-subscription {
+    display: grid;
+    grid-template-columns: minmax(0, 1.5fr) minmax(260px, .5fr);
+    gap: 16px;
+    align-items: stretch;
+    margin-top: 14px;
+    padding: 14px 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .proxy-subscription input {
+    font-family: "Geist Mono", monospace;
+    font-size: 12px;
+  }
+  .proxy-subscription-side { display: flex; flex-direction: column; justify-content: space-between; gap: 12px; }
+  .proxy-subscription-side .button-group { justify-content: flex-start; }
+  .proxy-protocol {
+    display: inline-block;
+    margin-right: 6px;
+    padding: 0 5px;
+    border: 1px solid var(--border);
+    border-radius: 3px;
+    color: var(--text-secondary);
+    font-family: "Geist Mono", monospace;
+    font-size: 10px;
+    line-height: 16px;
+    text-transform: uppercase;
+  }
   .proxy-list-section { margin-top: 18px; }
   .proxy-list-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 14px; margin-bottom: 10px; }
   .proxy-list-head h2 { margin: 0; font-size: 13px; }
@@ -2753,13 +2786,27 @@ HTML = r"""<!DOCTYPE html>
         <div class="proxy-summary-item"><div class="proxy-summary-label">未检测</div><div class="proxy-summary-value">--</div></div>
       </div>
 
+      <div class="proxy-subscription" id="proxy-subscription">
+        <div class="field">
+          <label for="proxy-subscription-url">订阅地址（代理协议 URI 列表，明文或 Base64）</label>
+          <input id="proxy-subscription-url" type="text" spellcheck="false" autocomplete="off" placeholder="https://example.com/api/export/subscription.txt?token=..." />
+        </div>
+        <div class="proxy-subscription-side">
+          <p class="proxy-format" id="proxy-subscription-status">尚未导入订阅。支持 VLESS、VMess、Trojan、Hysteria2、TUIC、Shadowsocks；高级协议由本机 sing-box 转本地 HTTP 桥接（bin/sing-box 或 config.proxy_singbox_path）。</p>
+          <div class="button-group">
+            <button class="primary" id="proxy-subscription-import" onclick="importProxySubscription()">导入订阅</button>
+            <button id="proxy-subscription-refresh" onclick="refreshProxySubscription()" disabled>刷新订阅</button>
+          </div>
+        </div>
+      </div>
+
       <div class="proxy-import">
         <div class="field">
           <label for="proxy-input">代理地址（每行一条）</label>
           <textarea id="proxy-input" spellcheck="false" autocomplete="off" placeholder="http://user:password@host:port&#10;http://Default.{session}:token@127.0.0.1:2260"></textarea>
         </div>
         <div class="proxy-import-actions">
-          <p class="proxy-format">支持 http、https、socks5、socks5h，以及 host:port:user:password。Resin 可在用户名中使用 <code>{session}</code> 或 <code>{account}</code>；每个 worker、每轮切换会生成独立粘性身份。一条健康模板可供多个 worker 使用。Camoufox 不支持带认证的 SOCKS5；Resin 开启强制认证时请使用 <code>http://</code>。</p>
+          <p class="proxy-format">支持 http、https、socks5、socks5h、vless、vmess、trojan、hysteria2、tuic、ss，以及整段 Base64 订阅文本。Resin / RapIP 可在用户名中使用 <code>{session}</code> 或 <code>{account}</code>；每个 worker、每轮切换会生成独立粘性身份。Camoufox 不支持带认证的 SOCKS5；Resin 开启强制认证时请使用 <code>http://</code>。</p>
           <div class="button-group">
             <button class="primary" id="proxy-import-button" onclick="importProxyInput()">导入代理</button>
             <button id="proxy-legacy-button" onclick="importLegacyProxies()">导入 proxies.txt</button>
@@ -3944,6 +3991,7 @@ function renderProxyPool(data) {
     `<div class="proxy-summary-item"><div class="proxy-summary-label">${esc(label)}</div><div class="proxy-summary-value ${cls}">${esc(value)}</div></div>`
   ).join("");
   document.getElementById("proxy-updated").textContent = proxyData.updated_at ? ("更新 " + proxyTime(proxyData.updated_at)) : "尚未写入";
+  renderProxySubscription(proxyData.subscription || {});
 
   const legacy = proxyData.legacy || {};
   const legacyButton = document.getElementById("proxy-legacy-button");
@@ -3984,7 +4032,7 @@ function renderProxyPool(data) {
     return `<tr>
       <td style="text-align:center"><input class="proxy-select proxy-row-select" type="checkbox" aria-label="选择 ${esc(item.display_url || "代理")}" data-proxy-id="${item.id}" ${proxySelected.has(item.id) ? "checked" : ""} onchange="toggleProxySelection('${item.id}', this.checked)"/></td>
       <td><span class="proxy-state ${stateClass}">${esc(proxyStatusLabel(status))}</span></td>
-      <td><div class="mono proxy-endpoint">${esc(item.display_url || "")}</div><div class="proxy-meta">${item.is_template ? "Resin 会话模板" : (item.has_auth ? "凭据已隐藏" : "无鉴权")} / ${esc(item.source || "panel")}${(proxyData.fixed_session_hints || []).some(h => h.original === item.display_url) ? " · 固化单次会话" : ""}</div></td>
+      <td><div class="mono proxy-endpoint">${esc(item.display_url || "")}</div><div class="proxy-meta">${item.protocol ? ('<span class="proxy-protocol">' + esc(item.protocol) + "</span>") : ""}${item.name ? esc(item.name) + " · " : ""}${item.is_template ? "Resin 会话模板" : (item.has_auth ? "凭据已隐藏" : "无鉴权")} / ${esc(item.source || "panel")}${(proxyData.fixed_session_hints || []).some(h => h.original === item.display_url) ? " · 固化单次会话" : ""}</div></td>
       <td><div class="mono">${exit}</div><div class="proxy-meta mono">${asn}</div>${org}</td>
       <td>${usage}</td>
       <td class="mono">${latency}</td>
@@ -4043,6 +4091,56 @@ function proxyImportMessage(result, prefix) {
   const hints = result.fixed_session_hints || [];
   const hintText = hints.length ? ("；检测到 " + hints.length + " 条固化会话身份（改 session 才能换新 IP），建议改用模板：" + hints[0].suggested_template + (hints.length > 1 ? " 等" : "")) : "";
   return prefix + (result.imported_count || 0) + " 条，重复 " + (result.duplicate_count || 0) + " 条" + errorText + hintText;
+}
+function renderProxySubscription(sub) {
+  const info = sub || {};
+  const button = document.getElementById("proxy-subscription-refresh");
+  if (button) button.disabled = !info.configured;
+  const status = document.getElementById("proxy-subscription-status");
+  if (!status) return;
+  if (!info.configured) {
+    status.textContent = "尚未导入订阅。支持 VLESS、VMess、Trojan、Hysteria2、TUIC、Shadowsocks；高级协议由本机 sing-box 转本地 HTTP 桥接（bin/sing-box 或 config.proxy_singbox_path）。";
+    return;
+  }
+  const counts = Object.entries(info.protocol_counts || {}).map(([key, value]) => key + " " + value).join(" / ");
+  const parts = [
+    "已保存订阅 " + (info.url || ""),
+    counts ? ("协议 " + counts) : "",
+    "节点 " + (info.total_nodes || 0) + " 个",
+    info.updated_at ? ("更新 " + proxyTime(info.updated_at)) : "",
+  ].filter(Boolean);
+  status.textContent = parts.join("，") + (info.last_error ? ("；最近错误：" + info.last_error) : "");
+}
+async function importProxySubscription() {
+  const input = document.getElementById("proxy-subscription-url");
+  const button = document.getElementById("proxy-subscription-import");
+  const url = (input.value || "").trim();
+  if (!url) { setMsg("proxy-msg", "请输入订阅地址", "err"); input.focus(); return; }
+  button.disabled = true;
+  setMsg("proxy-msg", "正在拉取并解析订阅…", "");
+  try {
+    const result = await api("/api/proxies/subscription", { method: "POST", body: JSON.stringify({ url }) });
+    input.value = "";
+    const testing = await startImportedProxyTests(result);
+    const counts = Object.entries(result.protocol_counts || {}).map(([key, value]) => key + " " + value).join(" / ");
+    setMsg("proxy-msg", proxyImportMessage(result, "订阅已导入 ") + (counts ? "（" + counts + "）" : "") + (testing ? "，已开始检测" : ""), "ok");
+    proxyPage = 1;
+    await refreshProxies(false);
+  } catch (e) { setMsg("proxy-msg", String(e.message || e), "err"); }
+  button.disabled = false;
+}
+async function refreshProxySubscription() {
+  const button = document.getElementById("proxy-subscription-refresh");
+  button.disabled = true;
+  setMsg("proxy-msg", "正在刷新订阅…", "");
+  try {
+    const result = await api("/api/proxies/subscription/refresh", { method: "POST", body: JSON.stringify({}) });
+    const testing = await startImportedProxyTests(result);
+    const counts = Object.entries(result.protocol_counts || {}).map(([key, value]) => key + " " + value).join(" / ");
+    setMsg("proxy-msg", proxyImportMessage(result, "订阅已刷新，新导入 ") + (counts ? "（" + counts + "）" : "") + (testing ? "，已开始检测" : ""), "ok");
+    await refreshProxies(false);
+  } catch (e) { setMsg("proxy-msg", String(e.message || e), "err"); }
+  button.disabled = false;
 }
 async function startImportedProxyTests(result) {
   const ids = result.imported_ids || [];
@@ -6466,7 +6564,7 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/health":
             self._json(200, {"ok": True})
             return
-        if u.path in ("/api/status", "/api/blacklist", "/api/stats", "/api/control", "/api/recovery", "/api/grok2api", "/api/proxies", "/api/ip-usage", "/api/ip-pool", "/api/ip-health", "/api/email-provider", "/api/email-profiles", "/api/email-domains", "/api/config/export", "/api/bfs", "/api/sso-state", "/api/accounts", "/api/mail-cleanup", "/api/outlook-pool", "/api/outlook-pool/export"):
+        if u.path in ("/api/status", "/api/blacklist", "/api/stats", "/api/control", "/api/recovery", "/api/grok2api", "/api/proxies", "/api/proxies/subscription", "/api/ip-usage", "/api/ip-pool", "/api/ip-health", "/api/email-provider", "/api/email-profiles", "/api/email-domains", "/api/config/export", "/api/bfs", "/api/sso-state", "/api/accounts", "/api/mail-cleanup", "/api/outlook-pool", "/api/outlook-pool/export"):
             if not self._require_read():
                 return
         if u.path == "/api/status":
@@ -6516,6 +6614,12 @@ class Handler(BaseHTTPRequestHandler):
                         page_size=(query.get("page_size") or ["50"])[0],
                     ),
                 )
+            except Exception as e:
+                self._json(500, {"ok": False, "error": redact_log_line(str(e))})
+            return
+        if u.path == "/api/proxies/subscription":
+            try:
+                self._json(200, {"ok": True, "subscription": subscription_info()})
             except Exception as e:
                 self._json(500, {"ok": False, "error": redact_log_line(str(e))})
             return
@@ -7042,6 +7146,28 @@ class Handler(BaseHTTPRequestHandler):
                     result = import_legacy_proxies()
                 else:
                     result = import_proxies(body.get("proxies"), source="panel")
+                if result.get("ok"):
+                    result = {
+                        key: value for key, value in result.items() if key != "items"
+                    }
+                self._json(200 if result.get("ok") else 400, result)
+            except Exception as e:
+                self._json(400, {"ok": False, "error": redact_log_line(str(e))})
+            return
+        if u.path == "/api/proxies/subscription":
+            try:
+                result = import_subscription(body.get("url"))
+                if result.get("ok"):
+                    result = {
+                        key: value for key, value in result.items() if key != "items"
+                    }
+                self._json(200 if result.get("ok") else 400, result)
+            except Exception as e:
+                self._json(400, {"ok": False, "error": redact_log_line(str(e))})
+            return
+        if u.path == "/api/proxies/subscription/refresh":
+            try:
+                result = refresh_subscription()
                 if result.get("ok"):
                     result = {
                         key: value for key, value in result.items() if key != "items"

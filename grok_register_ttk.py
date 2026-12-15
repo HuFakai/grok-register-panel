@@ -2203,7 +2203,16 @@ def _build_request_kwargs(**kwargs):
     if proxies is None:
         proxies = get_proxies()
     if proxies:
-        request_kwargs["proxies"] = proxies
+        try:
+            from proxy_protocol_runtime import effective_proxy_url
+
+            request_kwargs["proxies"] = {
+                key: effective_proxy_url(value)
+                for key, value in dict(proxies).items()
+                if value
+            }
+        except Exception:
+            raise
     request_kwargs.setdefault("timeout", 15)
     return request_kwargs
 
@@ -3527,6 +3536,17 @@ return (async () => {
 
 def enable_nsfw_for_token(token, cf_clearance="", user_agent="", log_callback=None):
     proxies = get_proxies()
+    if proxies:
+        try:
+            from proxy_protocol_runtime import effective_proxy_url
+
+            proxies = {
+                key: effective_proxy_url(value)
+                for key, value in dict(proxies).items()
+                if value
+            }
+        except Exception as exc:
+            return False, f"高级代理运行时不可用: {redact_sensitive_log_line(str(exc))}"
     ua = user_agent or get_user_agent()
     if log_callback:
         log_callback(

@@ -24,13 +24,43 @@ def redact_proxy(url: str) -> str:
                 return f"{host}:{port}:***"
             return s
         p = urlparse(s)
+        scheme = (p.scheme or "").lower()
+        if scheme in {"vless", "trojan", "hysteria2", "hy2", "tuic", "ss"}:
+            # Advanced proxy URIs carry credentials in userinfo and/or query
+            # parameters (Reality public keys, short ids, SNI...). Public views
+            # only keep the scheme, endpoint and subscription display name.
+            host = p.hostname or ""
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            endpoint = f"{host}:{p.port}" if p.port else host
+            if not endpoint:
+                endpoint = "***"
+            fragment = p.fragment or ""
+            return f"{scheme}://{endpoint}" + (f"#{fragment}" if fragment else "")
+        if scheme == "vmess":
+            # VMess payload is Base64 JSON containing UUID/server credentials.
+            return "vmess://***"
         if p.username or p.password:
             host = p.hostname or ""
             if p.port:
                 netloc = f"{host}:{p.port}"
             else:
                 netloc = host
-            return urlunparse((p.scheme, netloc, p.path, p.params, p.query, p.fragment))
+            query = p.query
+            if query and re.search(r"(?i)(token|key|secret|password)=", query):
+                query = re.sub(
+                    r"(?i)(^|&)([^=]*(?:token|key|secret|password)[^=]*)=([^&]*)",
+                    r"\1\2=***",
+                    query,
+                )
+            return urlunparse((p.scheme, netloc, p.path, p.params, query, p.fragment))
+        if p.query and re.search(r"(?i)(token|key|secret|password)=", p.query):
+            query = re.sub(
+                r"(?i)(^|&)([^=]*(?:token|key|secret|password)[^=]*)=([^&]*)",
+                r"\1\2=***",
+                p.query,
+            )
+            return urlunparse((p.scheme, p.netloc, p.path, p.params, query, p.fragment))
         return s
     except Exception:
         return re.sub(r"://([^:/@]+):([^@/]+)@", r"://***:***@", s)
@@ -94,7 +124,10 @@ def check_token_optional_read(provided: Optional[str], *, write: bool) -> bool:
 
 _EMAIL_RE = re.compile(r"(?<![\w.+-])([\w.+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})(?![\w.-])")
 _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}\b")
-_PROXY_RE = re.compile(r"\b(?:https?|socks5h?)://[^\s]+")
+_PROXY_RE = re.compile(
+    r"\b(?:https?|socks5h?|socks4a?|vless|vmess|trojan|hysteria2|hy2|tuic|ss)://[^\s]+",
+    re.IGNORECASE,
+)
 _ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _SECRET_VALUE_RE = re.compile(
     r"(?i)\b(access_token|refresh_token|id_token|sso|password|passwd|secret|api_key|management_key|token)"

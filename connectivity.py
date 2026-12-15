@@ -39,6 +39,9 @@ def check_proxy(proxy_url: str, http_get: Callable) -> CheckResult:
     if not proxy_url:
         return "代理", True, "未配置（直连）"
     try:
+        from proxy_protocol_runtime import effective_proxy_url
+
+        proxy_url = effective_proxy_url(proxy_url)
         u = urlparse(proxy_url)
         host = u.hostname or "127.0.0.1"
         port = u.port or (443 if u.scheme == "https" else 80)
@@ -62,6 +65,17 @@ def check_proxy(proxy_url: str, http_get: Callable) -> CheckResult:
 def check_xai_signup(proxy_url: str, http_get: Callable) -> CheckResult:
     """按注册浏览器同一出口检查 accounts.x.ai，CF 拦截时禁止继续建号。"""
     proxy_url = str(proxy_url or "").strip()
+    if proxy_url:
+        try:
+            from proxy_protocol_runtime import effective_proxy_url
+
+            proxy_url = effective_proxy_url(proxy_url)
+        except Exception as exc:
+            return (
+                XAI_SIGNUP_CHECK_NAME,
+                False,
+                redact_log_line(str(exc)),
+            )
     proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else {}
     try:
         resp = http_get(
